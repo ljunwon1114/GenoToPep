@@ -9,7 +9,7 @@ import shlex
 import sqlite3
 import sys
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
@@ -191,11 +191,33 @@ OCCURRENCE_FIELDS = [
 EXCLUSION_FIELDS = ["source_gene_id", "parent_protein_id", "sequence", "reason"]
 
 
+def _expected_payload_names(prefix: str, strategy: str, input_type: str) -> set[str]:
+    names = {
+        f"{prefix}.command.txt",
+        f"{prefix}.run-config.yaml",
+        f"{prefix}.run.log",
+        f"{prefix}.{strategy}.peptides.faa.gz",
+        f"{prefix}.{strategy}.peptide_occurrences.tsv.gz",
+        f"{prefix}.{strategy}.exclusions.tsv.gz",
+    }
+    if input_type == "fna":
+        names.update(
+            {
+                f"{prefix}.orfs.faa.gz",
+                f"{prefix}.orfs.fna.gz",
+                f"{prefix}.orfs.gff3.gz",
+                f"{prefix}.orfs.tsv.gz",
+            }
+        )
+    return names
+
+
 def _verify_complete_resume(
     *,
     output: Path,
     prefix: str,
     input_path: Path,
+    input_type: str,
     gff: Path | None,
     strategy: str,
     min_length: int,
@@ -210,29 +232,96 @@ def _verify_complete_resume(
     if not manifest_path.is_file() or not config_path.is_file() or not checksum_path.is_file():
         raise ValueError("resume requires a complete manifest, configuration, and checksum file")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("status") != "complete" or manifest.get("genotopep_version") != __version__:
+    if (
+        not isinstance(manifest, Mapping)
+        or manifest.get("schema_version") != 1
+        or manifest.get("status") != "complete"
+        or manifest.get("genotopep_version") != __version__
+    ):
         raise ValueError("resume manifest is incomplete or belongs to another GenoToPep version")
+    expected_payload_names = _expected_payload_names(prefix, strategy, input_type)
+    if (
+        manifest.get("config_file") != config_path.name
+        or manifest.get("outputs") != sorted(expected_payload_names)
+    ):
+        raise ValueError("resume manifest output inventory does not match the requested run")
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, Mapping):
+        raise ValueError("resume configuration is malformed")  # noqa: TRY004 - invalid file content
+    input_config = config.get("input")
+    strategy_config = config.get("strategy")
+    if not isinstance(input_config, Mapping) or not isinstance(strategy_config, Mapping):
+        raise ValueError(  # noqa: TRY004 - invalid file content
+            "resume configuration is missing required sections"
+        )
     expected_modes = list(normalize_cleavage_modes(cleavage_modes)) if strategy == "cleavage" else []
+    expected_orf_calling = {
+        "engine": "pyrodigal" if input_type == "fna" else None,
+        "version": pyrodigal.__version__ if input_type == "fna" else None,
+        "mode": "meta" if input_type == "fna" else None,
+        "min_protein_aa": min_orf_aa if input_type == "fna" else None,
+        "min_gene_nt": min_orf_aa * 3 + 3 if input_type == "fna" else None,
+        "closed": False if input_type == "fna" else None,
+        "max_overlap": 0 if input_type == "fna" else None,
+    }
     checks = [
-        (config["input"]["path"], str(input_path)),
-        (config["input"]["sha256"], sha256_file(input_path)),
-        (config["input"].get("gff"), str(gff) if gff else None),
-        (config["input"].get("gff_sha256"), sha256_file(gff) if gff else None),
-        (config["strategy"]["name"], strategy),
-        (config["strategy"]["min_length"], min_length),
-        (config["strategy"]["max_length"], max_length),
-        (config["strategy"].get("stride"), stride if strategy == "windows" else None),
-        (config["strategy"].get("cleavage_modes"), expected_modes),
-        (config["orf_calling"].get("min_protein_aa"), min_orf_aa if config["input"]["type"] == "fna" else None),
+        (config.get("schema_version"), 1),
+        (config.get("code_identity"), semantic_code_identity()),
+        (input_config.get("type"), input_type),
+        (input_config.get("path"), str(input_path)),
+        (input_config.get("sha256"), sha256_file(input_path)),
+        (input_config.get("size_bytes"), input_path.stat().st_size),
+        (input_config.get("gff"), str(gff) if gff else None),
+        (input_config.get("gff_sha256"), sha256_file(gff) if gff else None),
+        (strategy_config.get("name"), strategy),
+        (strategy_config.get("min_length"), min_length),
+        (strategy_config.get("max_length"), max_length),
+        (strategy_config.get("stride"), stride if strategy == "windows" else None),
+        (strategy_config.get("cleavage_modes"), expected_modes),
+        (config.get("orf_calling"), expected_orf_calling),
+        (
+            config.get("normalization"),
+            {
+                "terminal_stop": "remove",
+                "allowed_alphabet": "canonical_20",
+                "peptide_identity": "sha256_exact_sequence",
+            },
+        ),
     ]
     if any(observed != expected for observed, expected in checks):
         raise ValueError("resume parameters or input fingerprints do not match the completed run")
-    for line in checksum_path.read_text(encoding="utf-8").splitlines():
+    checksum_lines = checksum_path.read_text(encoding="utf-8").splitlines()
+    if not checksum_lines:
+        raise ValueError("resume checksum manifest is empty")
+    checksum_entries: list[tuple[str, str]] = []
+    for line in checksum_lines:
         expected_hash, filename = line.split(maxsplit=1)
-        path = output / filename.strip()
+        if len(expected_hash) != 64 or any(char not in "0123456789abcdef" for char in expected_hash):
+            raise ValueError("resume checksum hash is malformed")
+        filename = filename.strip()
+        if (
+            not filename
+            or filename in {".", ".."}
+            or Path(filename).is_absolute()
+            or Path(filename).name != filename
+            or "/" in filename
+            or "\\" in filename
+        ):
+            raise ValueError(f"resume checksum filename is unsafe: {filename}")
+        checksum_entries.append((expected_hash, filename))
+    checksum_names = [filename for _, filename in checksum_entries]
+    if len(checksum_names) != len(set(checksum_names)):
+        raise ValueError("resume checksum manifest contains duplicate filenames")
+    expected_checksum_names = expected_payload_names | {manifest_path.name}
+    if set(checksum_names) != expected_checksum_names:
+        raise ValueError("resume checksum inventory does not match the completed run")
+    actual_names = {path.name for path in output.iterdir()}
+    if actual_names != expected_checksum_names | {checksum_path.name}:
+        raise ValueError("resume output directory inventory does not match the completed run")
+    for expected_hash, filename in checksum_entries:
+        path = output / filename
         if not path.is_file() or sha256_file(path) != expected_hash:
-            raise ValueError(f"resume checksum validation failed for {filename.strip()}")
+            raise ValueError(f"resume checksum validation failed for {filename}")
 
 
 def run_generation(
@@ -271,6 +360,7 @@ def run_generation(
                 output=output,
                 prefix=prefix,
                 input_path=input_path,
+                input_type="faa" if proteins else "fna",
                 gff=gff,
                 strategy=strategy,
                 min_length=min_length,

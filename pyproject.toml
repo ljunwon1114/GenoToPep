@@ -54,6 +54,7 @@ exclude = [
   "/dist*",
   "/results",
   "/work",
+  "/tests",
 ]
 
 [tool.hatch.build.targets.wheel]
