@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "genotopep"
+version = "0.1.0"
+description = "Reproducible peptide candidate generation from assemblies and predicted proteins"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Jun Won Lee" }]
+keywords = ["bioinformatics", "metagenomics", "peptides", "genomics"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+  "pyrodigal>=3.6,<4",
+  "PyYAML>=6,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2",
+  "pytest>=8,<10",
+  "ruff>=0.9,<1",
+]
+
+[project.scripts]
+genotopep = "genotopep.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ljunwon1114/GenoToPep"
+Repository = "https://github.com/ljunwon1114/GenoToPep"
+Issues = "https://github.com/ljunwon1114/GenoToPep/issues"
+
+[tool.hatch.build]
+exclude = [
+  "/.venv*",
+  "/venv",
+  "/env",
+  "/.env",
+  "/build",
+  "/dist*",
+  "/results",
+  "/work",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/genotopep"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
