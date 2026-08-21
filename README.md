@@ -14,13 +14,6 @@ genotopep --version
 genotopep --help
 ```
 
-For local development:
-
-```bash
-python -m pip install -e ".[dev]"
-pytest
-```
-
 ## Input routes
 
 - Nucleotide assembly: `--assembly sample.fna[.gz]`
@@ -138,24 +131,6 @@ The peptide FASTA contains one record per exact amino-acid sequence. Its ID is `
 Only the canonical 20 amino acids are admitted to predictor-facing peptide FASTA. Candidates containing other symbols are written to the exclusions table with a reason.
 
 Outputs are written through an incomplete sibling directory and renamed only after successful completion. An existing output directory is never overwritten. `--resume` accepts only an identical, complete run after configuration, input fingerprint, and output checksum verification; it does not resume a partially written stage.
-
-## GFF3 mapping scope
-
-The current mapper resolves a protein FASTA identifier against GFF3 `ID`, `protein_id`, `locus_tag`, or `Parent`. Missing and ambiguous mappings are errors. Single-CDS bacterial proteins are supported; multipart spliced CDS models are not yet supported.
-
-FAA-only runs provide protein-relative coordinates and record that genomic coordinates are unavailable. Their short-ORF recall remains limited by the upstream annotation or gene-calling workflow.
-
-## Scientific scope
-
-GenoToPep candidate generation does **not** establish:
-
-- that a candidate is a true coding gene;
-- that a candidate is an AMP;
-- that a candidate is non-toxic or non-hemolytic;
-- that a peptide naturally exists in the sample;
-- that a peptide is biologically active.
-
-Those questions require downstream computational evidence and, where appropriate, experimental validation.
 
 ## License
 
