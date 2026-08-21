@@ -132,6 +132,12 @@ Only the canonical 20 amino acids are admitted to predictor-facing peptide FASTA
 
 Outputs are written through an incomplete sibling directory and renamed only after successful completion. An existing output directory is never overwritten. `--resume` accepts only an identical, complete run after configuration, input fingerprint, and output checksum verification; it does not resume a partially written stage.
 
+## GFF3 mapping scope
+
+The current mapper resolves a protein FASTA identifier against GFF3 `ID`, `protein_id`, `locus_tag`, or `Parent`. Missing and ambiguous mappings are errors. Single-CDS bacterial proteins are supported; multipart spliced CDS models are not yet supported.
+
+FAA-only runs provide protein-relative coordinates and record that genomic coordinates are unavailable. Their short-ORF recall remains limited by the upstream annotation or gene-calling workflow.
+
 ## License
 
 Copyright (C) 2026 Jun Won Lee.
