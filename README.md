@@ -2,8 +2,6 @@
 
 GenoToPep is a reproducible command-line package for generating peptide candidate universes from metagenome assemblies or predicted-protein FASTA files.
 
-Candidate generation is deliberately separated from coding validation, AMP prediction, toxicity/hemolysis prediction, detection of naturally occurring peptides, and experimental activity.
-
 ## Installation
 
 Python 3.10 or newer is required.
