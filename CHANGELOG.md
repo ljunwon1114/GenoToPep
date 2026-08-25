@@ -4,6 +4,19 @@ All notable user-visible changes to GenoToPep are documented here.
 
 ## [Unreleased]
 
+## [0.2.0.1] - 2026-08-25
+
+### Documentation
+
+- Reorganized the README around version-independent installation, a concise executable Quickstart, output relationships, and a consolidated reproducibility section.
+- Moved the 26-column occurrence and 10-column exclusion contracts to `docs/OUTPUT_SCHEMA.md` and added the complete 15-column ORF TSV contract.
+- Documented coordinate-scope, input-route, strategy-specific, and dataframe null-value semantics before the conditional output columns.
+- Added live PyPI, Bioconda, license, and CI badges.
+
+### Validation
+
+- Expanded release-document contract tests to fix the README section order, Quickstart warning placement, version-independent installation, and exact output-schema structure.
+
 ## [0.2.0] - 2026-08-25
 
 ### Added
@@ -35,5 +48,6 @@ All notable user-visible changes to GenoToPep are documented here.
 - Candidate generation remains exhaustive: there is no cap, sampling, or approximate deduplication.
 - Self-authored checksums detect accidental corruption and internal inconsistency; they are not authentication against deliberate replacement of the complete output inventory.
 
-[Unreleased]: https://github.com/ljunwon1114/GenoToPep/compare/v0.1.0.1...HEAD
+[Unreleased]: https://github.com/ljunwon1114/GenoToPep/compare/v0.2.0.1...HEAD
+[0.2.0.1]: https://github.com/ljunwon1114/GenoToPep/compare/v0.2.0...v0.2.0.1
 [0.2.0]: https://github.com/ljunwon1114/GenoToPep/compare/v0.1.0.1...v0.2.0
