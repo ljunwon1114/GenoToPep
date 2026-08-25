@@ -5,10 +5,13 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import shlex
+import shutil
 import sqlite3
 import sys
 import uuid
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields
@@ -29,6 +32,7 @@ from .annotations import (
 )
 from .core import peptide_id, read_fasta
 from .generation import (
+    cleavage_boundaries,
     generate_cleavage,
     generate_intact,
     generate_windows,
@@ -37,6 +41,9 @@ from .generation import (
 from .orfs import OrfRecord, build_gene_finder, call_orfs
 
 CANONICAL_AA = frozenset("ACDEFGHIKLMNPQRSTVWY")
+SCHEMA_VERSION = 2
+LARGE_CANDIDATE_THRESHOLD = 10_000_000
+GZIP_COMPRESSLEVEL = 6
 
 
 @dataclass(frozen=True)
@@ -105,10 +112,43 @@ def semantic_code_identity() -> dict[str, str]:
 def deterministic_gzip_text(path: Path) -> Iterator[TextIO]:
     with (
         path.open("wb") as raw,
-        gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed,
+        gzip.GzipFile(
+            filename="",
+            mode="wb",
+            fileobj=raw,
+            mtime=0,
+            compresslevel=GZIP_COMPRESSLEVEL,
+        ) as compressed,
         io.TextIOWrapper(compressed, encoding="utf-8", newline="") as text,
     ):
         yield text
+
+
+def _acquire_generation_lock(output: Path) -> tuple[Path, str]:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = output.parent / f".{output.name}.genotopep.lock"
+    token = f"pid={os.getpid()} uuid={uuid.uuid4().hex}\n"
+    try:
+        descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError as error:
+        raise FileExistsError(
+            f"generation lock already exists for output {output}: {lock_path}"
+        ) from error
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(token)
+    except BaseException:
+        lock_path.unlink(missing_ok=True)
+        raise
+    return lock_path, token
+
+
+def _release_generation_lock(lock_path: Path, token: str) -> None:
+    try:
+        if lock_path.read_text(encoding="utf-8") == token:
+            lock_path.unlink()
+    except OSError:
+        pass
 
 
 def _faa_sources(
@@ -178,6 +218,171 @@ def _occurrences(source: SourceProtein, strategy: str, min_length: int, max_leng
     raise ValueError(f"unsupported strategy: {strategy}")
 
 
+def _window_count(length: int, min_length: int, max_length: int, stride: int) -> int:
+    return sum(
+        (length - window_length) // stride + 1
+        for window_length in range(min_length, min(max_length, length) + 1)
+    )
+
+
+def _canonical_runs(sequence: str) -> Iterator[tuple[int, int]]:
+    run_start: int | None = None
+    for index, residue in enumerate(sequence):
+        if residue in CANONICAL_AA:
+            if run_start is None:
+                run_start = index
+        elif run_start is not None:
+            yield run_start, index
+            run_start = None
+    if run_start is not None:
+        yield run_start, len(sequence)
+
+
+def _valid_window_count(
+    sequence: str, min_length: int, max_length: int, stride: int
+) -> int:
+    count = 0
+    for run_start, run_end in _canonical_runs(sequence):
+        first_start = ((run_start + stride - 1) // stride) * stride
+        for window_length in range(
+            min_length, min(max_length, run_end - run_start) + 1
+        ):
+            last_start = run_end - window_length
+            if first_start <= last_start:
+                count += (last_start - first_start) // stride + 1
+    return count
+
+
+def _estimate_source_strategy(
+    sequence: str,
+    strategy: str,
+    min_length: int,
+    max_length: int,
+    stride: int,
+    cleavage_modes: tuple[str, ...],
+) -> tuple[int, int]:
+    if strategy == "intact":
+        total = int(min_length <= len(sequence) <= max_length)
+        valid = total if set(sequence) <= CANONICAL_AA else 0
+    elif strategy == "windows":
+        total = _window_count(len(sequence), min_length, max_length, stride)
+        valid = _valid_window_count(sequence, min_length, max_length, stride)
+    elif strategy == "cleavage":
+        boundaries = cleavage_boundaries(sequence, cleavage_modes)
+        invalid_positions = [
+            index for index, residue in enumerate(sequence) if residue not in CANONICAL_AA
+        ]
+        total = 0
+        valid = 0
+        for left_index, start in enumerate(boundaries[:-1]):
+            lower = start + min_length
+            upper = start + max_length
+            first = bisect_left(boundaries, lower, left_index + 1)
+            total += bisect_right(boundaries, upper, first) - first
+            invalid_index = bisect_left(invalid_positions, start)
+            if invalid_index < len(invalid_positions):
+                upper = min(upper, invalid_positions[invalid_index])
+            valid += max(0, bisect_right(boundaries, upper, first) - first)
+    else:
+        raise ValueError(f"unsupported estimate strategy: {strategy}")
+    return valid, total - valid
+
+
+def _scale_warnings(
+    counts: Mapping[str, Mapping[str, int]],
+) -> list[dict[str, int | str]]:
+    warnings: list[dict[str, int | str]] = []
+    for strategy, strategy_counts in counts.items():
+        candidate_events = (
+            strategy_counts["occurrences"] + strategy_counts["exclusions"]
+        )
+        if candidate_events >= LARGE_CANDIDATE_THRESHOLD:
+            warnings.append({
+                "code": "large_candidate_universe",
+                "strategy": strategy,
+                "candidate_events": candidate_events,
+                "threshold": LARGE_CANDIDATE_THRESHOLD,
+                "message": (
+                    "Estimated generation may require substantial runtime and storage; "
+                    "provision resources using representative local measurements."
+                ),
+            })
+    return warnings
+
+
+def run_estimate(
+    *,
+    strategies: tuple[str, ...],
+    proteins: Path | None,
+    assembly: Path | None,
+    gff: Path | None,
+    min_length: int,
+    max_length: int,
+    stride: int,
+    cleavage_modes: tuple[str, ...],
+    min_orf_aa: int,
+) -> dict[str, object]:
+    if (proteins is None) == (assembly is None):
+        raise ValueError("exactly one of proteins or assembly must be provided")
+    if gff is not None and proteins is None:
+        raise ValueError("--gff is only valid with --proteins")
+    if min_length < 1 or max_length < min_length:
+        raise ValueError("length range must satisfy 1 <= min-length <= max-length")
+    if stride < 1:
+        raise ValueError("stride must be at least 1")
+    if min_orf_aa < 1:
+        raise ValueError("min_orf_aa must be at least 1")
+    input_path = proteins or assembly
+    assert input_path is not None
+    if not input_path.is_file():
+        raise ValueError(f"input does not exist: {input_path}")
+    if gff is not None and not gff.is_file():
+        raise ValueError(f"GFF3 input does not exist: {gff}")
+    normalized_modes = normalize_cleavage_modes(cleavage_modes)
+    audit = InputAudit()
+    if proteins is not None:
+        sources = _faa_sources(proteins, gff, audit)
+    else:
+        assert assembly is not None
+        sources = _assembly_sources(assembly, min_orf_aa, lambda _orf: None, audit)
+    counts = {
+        strategy: {"occurrences": 0, "exclusions": 0}
+        for strategy in strategies
+    }
+    source_proteins = 0
+    total_protein_aa = 0
+    for source in sources:
+        source_proteins += 1
+        total_protein_aa += len(source.sequence)
+        for strategy in strategies:
+            occurrences, exclusions = _estimate_source_strategy(
+                source.sequence,
+                strategy,
+                min_length,
+                max_length,
+                stride,
+                normalized_modes,
+            )
+            counts[strategy]["occurrences"] += occurrences
+            counts[strategy]["exclusions"] += exclusions
+    total_occurrences = sum(
+        strategy_counts["occurrences"] for strategy_counts in counts.values()
+    )
+    total_exclusions = sum(
+        strategy_counts["exclusions"] for strategy_counts in counts.values()
+    )
+    return {
+        "schema_version": 1,
+        "source_proteins": source_proteins,
+        "total_protein_aa": total_protein_aa,
+        "strategies": counts,
+        "total_occurrences": total_occurrences,
+        "total_exclusions": total_exclusions,
+        "total_candidate_events": total_occurrences + total_exclusions,
+        "warnings": _scale_warnings(counts),
+    }
+
+
 OCCURRENCE_FIELDS = [
     "peptide_id", "peptide_sequence", "peptide_length", "generation_strategy",
     "source_input_type", "source_gene_id", "parent_protein_id", "original_protein_header",
@@ -188,7 +393,47 @@ OCCURRENCE_FIELDS = [
     "internal_boundaries_joined", "orf_caller", "orf_caller_version", "min_gene_nt",
 ]
 
-EXCLUSION_FIELDS = ["source_gene_id", "parent_protein_id", "sequence", "reason"]
+EXCLUSION_FIELDS = [
+    "source_input_type",
+    "source_gene_id",
+    "parent_protein_id",
+    "original_protein_header",
+    "protein_length",
+    "generation_strategy",
+    "reason",
+    "excluded_occurrences",
+    "noncanonical_positions_aa_1based",
+    "noncanonical_residues",
+]
+
+
+def _initialize_sequence_database(database: sqlite3.Connection) -> None:
+    database.execute("PRAGMA journal_mode = OFF")
+    database.execute("PRAGMA synchronous = OFF")
+    database.execute("PRAGMA locking_mode = EXCLUSIVE")
+    database.execute(
+        "CREATE TABLE peptides (sequence TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID"
+    )
+
+
+def _payload_paths(directory: Path, prefix: str, strategy: str) -> dict[str, Path]:
+    return {
+        "peptides_faa": directory / f"{prefix}.{strategy}.peptides.faa.gz",
+        "peptide_occurrences_tsv": (
+            directory / f"{prefix}.{strategy}.peptide_occurrences.tsv.gz"
+        ),
+        "exclusions_tsv": directory / f"{prefix}.{strategy}.exclusions.tsv.gz",
+    }
+
+
+def _combined_payload_sha256(payload_hashes: Mapping[str, str]) -> str:
+    digest = hashlib.sha256()
+    for role in sorted(payload_hashes):
+        digest.update(role.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(payload_hashes[role].encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def _expected_payload_names(prefix: str, strategy: str, input_type: str) -> set[str]:
@@ -234,7 +479,7 @@ def _verify_complete_resume(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if (
         not isinstance(manifest, Mapping)
-        or manifest.get("schema_version") != 1
+        or manifest.get("schema_version") != SCHEMA_VERSION
         or manifest.get("status") != "complete"
         or manifest.get("genotopep_version") != __version__
     ):
@@ -265,13 +510,11 @@ def _verify_complete_resume(
         "max_overlap": 0 if input_type == "fna" else None,
     }
     checks = [
-        (config.get("schema_version"), 1),
+        (config.get("schema_version"), SCHEMA_VERSION),
         (config.get("code_identity"), semantic_code_identity()),
         (input_config.get("type"), input_type),
-        (input_config.get("path"), str(input_path)),
         (input_config.get("sha256"), sha256_file(input_path)),
         (input_config.get("size_bytes"), input_path.stat().st_size),
-        (input_config.get("gff"), str(gff) if gff else None),
         (input_config.get("gff_sha256"), sha256_file(gff) if gff else None),
         (strategy_config.get("name"), strategy),
         (strategy_config.get("min_length"), min_length),
@@ -284,12 +527,41 @@ def _verify_complete_resume(
             {
                 "terminal_stop": "remove",
                 "allowed_alphabet": "canonical_20",
+                "case": "upper",
                 "peptide_identity": "sha256_exact_sequence",
+            },
+        ),
+        (
+            config.get("compression"),
+            {
+                "format": "gzip",
+                "compresslevel": GZIP_COMPRESSLEVEL,
+                "embedded_filename": "",
+                "mtime": 0,
             },
         ),
     ]
     if any(observed != expected for observed, expected in checks):
         raise ValueError("resume parameters or input fingerprints do not match the completed run")
+    expected_payload_paths = _payload_paths(output, prefix, strategy)
+    payload_files = manifest.get("payload_files")
+    if not isinstance(payload_files, Mapping) or set(payload_files) != set(
+        expected_payload_paths
+    ):
+        raise ValueError("resume payload inventory is malformed")
+    payload_hashes: dict[str, str] = {}
+    for role, path in expected_payload_paths.items():
+        entry = payload_files.get(role)
+        if not isinstance(entry, Mapping) or entry.get("filename") != path.name:
+            raise ValueError("resume payload inventory does not match the requested run")
+        if not path.is_file():
+            raise ValueError(f"resume payload is missing: {path.name}")
+        actual_hash = sha256_file(path)
+        if entry.get("sha256") != actual_hash:
+            raise ValueError(f"resume payload checksum failed for {path.name}")
+        payload_hashes[role] = actual_hash
+    if manifest.get("payload_sha256") != _combined_payload_sha256(payload_hashes):
+        raise ValueError("resume combined payload checksum failed")
     checksum_lines = checksum_path.read_text(encoding="utf-8").splitlines()
     if not checksum_lines:
         raise ValueError("resume checksum manifest is empty")
@@ -371,23 +643,29 @@ def run_generation(
             )
             return output
         raise FileExistsError(f"output already exists: {output}")
+    lock_path, lock_token = _acquire_generation_lock(output)
     temp = output.parent / f".{output.name}.incomplete.{uuid.uuid4().hex}"
-    temp.mkdir(parents=True, exist_ok=False)
     start_time = datetime.now(timezone.utc).isoformat()
     log_path = temp / f"{prefix}.run.log"
-    log_handle = log_path.open("w", encoding="utf-8")
+    log_handle = None
+    database: sqlite3.Connection | None = None
 
     def log(message: str) -> None:
+        assert log_handle is not None
         timestamp = datetime.now(timezone.utc).isoformat()
         log_handle.write(f"{timestamp}\t{message}\n")
         log_handle.flush()
 
     try:
+        if output.exists():
+            raise FileExistsError(f"output already exists: {output}")
+        temp.mkdir(parents=True, exist_ok=False)
+        log_handle = log_path.open("w", encoding="utf-8")
         log("run_started")
         input_hash = sha256_file(input_path)
         input_audit = InputAudit()
         config = {
-            "schema_version": 1,
+            "schema_version": SCHEMA_VERSION,
             "input": {
                 "type": "faa" if proteins else "fna",
                 "path": str(input_path),
@@ -416,7 +694,14 @@ def run_generation(
             "normalization": {
                 "terminal_stop": "remove",
                 "allowed_alphabet": "canonical_20",
+                "case": "upper",
                 "peptide_identity": "sha256_exact_sequence",
+            },
+            "compression": {
+                "format": "gzip",
+                "compresslevel": GZIP_COMPRESSLEVEL,
+                "embedded_filename": "",
+                "mtime": 0,
             },
             "runtime": {
                 "python": sys.version.split()[0],
@@ -430,10 +715,11 @@ def run_generation(
 
         db_path = temp / ".sequence_master.sqlite3"
         database = sqlite3.connect(db_path)
-        database.execute("CREATE TABLE peptides (id TEXT PRIMARY KEY, sequence TEXT NOT NULL, length INTEGER NOT NULL)")
+        _initialize_sequence_database(database)
         source_count = 0
         occurrences_count = 0
         exclusions_count = 0
+        exclusion_groups_count = 0
         tsv_path = temp / f"{prefix}.{strategy}.peptide_occurrences.tsv.gz"
         exclusions_path = temp / f"{prefix}.{strategy}.exclusions.tsv.gz"
         with ExitStack() as stack:
@@ -447,56 +733,78 @@ def run_generation(
                 )
             occurrence_handle = stack.enter_context(deterministic_gzip_text(tsv_path))
             exclusion_handle = stack.enter_context(deterministic_gzip_text(exclusions_path))
-            occurrence_writer = csv.DictWriter(occurrence_handle, fieldnames=OCCURRENCE_FIELDS, delimiter="\t", lineterminator="\n")
-            exclusion_writer = csv.DictWriter(exclusion_handle, fieldnames=EXCLUSION_FIELDS, delimiter="\t", lineterminator="\n")
-            occurrence_writer.writeheader()
-            exclusion_writer.writeheader()
+            occurrence_writer = csv.writer(
+                occurrence_handle, delimiter="\t", lineterminator="\n"
+            )
+            exclusion_writer = csv.writer(
+                exclusion_handle, delimiter="\t", lineterminator="\n"
+            )
+            occurrence_writer.writerow(OCCURRENCE_FIELDS)
+            exclusion_writer.writerow(EXCLUSION_FIELDS)
             for source in sources:
                 source_count += 1
+                source_exclusions = 0
                 for occurrence in _occurrences(source, strategy, min_length, max_length, stride, normalized_modes):
                     if not occurrence.sequence or not set(occurrence.sequence) <= CANONICAL_AA:
-                        exclusion_writer.writerow({
-                            "source_gene_id": source.id,
-                            "parent_protein_id": source.id,
-                            "sequence": occurrence.sequence,
-                            "reason": "noncanonical_amino_acid",
-                        })
+                        source_exclusions += 1
                         exclusions_count += 1
                         continue
                     pid = peptide_id(occurrence.sequence)
-                    database.execute("INSERT OR IGNORE INTO peptides VALUES (?, ?, ?)", (pid, occurrence.sequence, len(occurrence.sequence)))
+                    database.execute(
+                        "INSERT OR IGNORE INTO peptides (sequence) VALUES (?)",
+                        (occurrence.sequence,),
+                    )
                     genomic_start = genomic_end = None
                     if source.gff_feature is not None:
                         genomic_start, genomic_end = map_peptide_to_genome(source.gff_feature, occurrence.start, occurrence.end)
-                    occurrence_writer.writerow({
-                        "peptide_id": pid,
-                        "peptide_sequence": occurrence.sequence,
-                        "peptide_length": len(occurrence.sequence),
-                        "generation_strategy": occurrence.strategy,
-                        "source_input_type": source.source_input_type,
-                        "source_gene_id": source.id,
-                        "parent_protein_id": source.id,
-                        "original_protein_header": source.header,
-                        "protein_length": len(source.sequence),
-                        "peptide_start_aa_1based": occurrence.start,
-                        "peptide_end_aa_1based": occurrence.end,
-                        "coordinate_scope": "protein_and_genomic" if source.contig_id else "protein_only",
-                        "parent_contig": source.contig_id,
-                        "gene_start_nt_1based": source.gene_start,
-                        "gene_end_nt_1based": source.gene_end,
-                        "gene_strand": source.strand,
-                        "peptide_start_nt_1based": genomic_start,
-                        "peptide_end_nt_1based": genomic_end,
-                        "window_length": occurrence.window_length,
-                        "window_stride": occurrence.stride,
-                        "cleavage_modes": ",".join(occurrence.cleavage_modes),
-                        "elementary_fragment_count": occurrence.elementary_fragment_count,
-                        "internal_boundaries_joined": occurrence.internal_boundaries_joined,
-                        "orf_caller": source.orf_caller,
-                        "orf_caller_version": source.orf_caller_version,
-                        "min_gene_nt": source.min_gene_nt,
-                    })
+                    occurrence_writer.writerow((
+                        pid,
+                        occurrence.sequence,
+                        len(occurrence.sequence),
+                        occurrence.strategy,
+                        source.source_input_type,
+                        source.id,
+                        source.id,
+                        source.header,
+                        len(source.sequence),
+                        occurrence.start,
+                        occurrence.end,
+                        "protein_and_genomic" if source.contig_id else "protein_only",
+                        source.contig_id,
+                        source.gene_start,
+                        source.gene_end,
+                        source.strand,
+                        genomic_start,
+                        genomic_end,
+                        occurrence.window_length,
+                        occurrence.stride,
+                        ",".join(occurrence.cleavage_modes),
+                        occurrence.elementary_fragment_count,
+                        occurrence.internal_boundaries_joined,
+                        source.orf_caller,
+                        source.orf_caller_version,
+                        source.min_gene_nt,
+                    ))
                     occurrences_count += 1
+                if source_exclusions:
+                    noncanonical = [
+                        (index, residue)
+                        for index, residue in enumerate(source.sequence, start=1)
+                        if residue not in CANONICAL_AA
+                    ]
+                    exclusion_writer.writerow((
+                        source.source_input_type,
+                        source.id,
+                        source.id,
+                        source.header,
+                        len(source.sequence),
+                        strategy,
+                        "noncanonical_amino_acid",
+                        source_exclusions,
+                        ",".join(str(index) for index, _ in noncanonical),
+                        ",".join(residue for _, residue in noncanonical),
+                    ))
+                    exclusion_groups_count += 1
         log(f"source_proteins={source_count}")
         config["input"]["audit"] = asdict(input_audit)
         (temp / f"{prefix}.run-config.yaml").write_text(
@@ -506,25 +814,42 @@ def run_generation(
         unique_count = database.execute("SELECT COUNT(*) FROM peptides").fetchone()[0]
         faa_path = temp / f"{prefix}.{strategy}.peptides.faa.gz"
         with deterministic_gzip_text(faa_path) as faa_handle:
-            for pid, sequence in database.execute("SELECT id, sequence FROM peptides ORDER BY rowid"):
-                faa_handle.write(f">{pid}\n{sequence}\n")
+            for (sequence,) in database.execute(
+                "SELECT sequence FROM peptides ORDER BY sequence COLLATE BINARY"
+            ):
+                faa_handle.write(f">{peptide_id(sequence)}\n{sequence}\n")
         database.close()
+        database = None
         db_path.unlink()
 
-        counts = {"unique_peptides": unique_count, "occurrences": occurrences_count, "exclusions": exclusions_count}
+        counts = {
+            "unique_peptides": unique_count,
+            "occurrences": occurrences_count,
+            "exclusions": exclusions_count,
+            "exclusion_groups": exclusion_groups_count,
+        }
         log(f"counts={json.dumps(counts, sort_keys=True)}")
         log("run_complete")
         log_handle.close()
         end_time = datetime.now(timezone.utc).isoformat()
         manifest_path = temp / f"{prefix}.manifest.json"
+        payload_paths = _payload_paths(temp, prefix, strategy)
+        payload_files = {
+            role: {"filename": path.name, "sha256": sha256_file(path)}
+            for role, path in payload_paths.items()
+        }
         manifest = {
-            "schema_version": 1,
+            "schema_version": SCHEMA_VERSION,
             "status": "complete",
             "genotopep_version": __version__,
             "started_at": start_time,
             "completed_at": end_time,
             "counts": counts,
             "config_file": f"{prefix}.run-config.yaml",
+            "payload_files": payload_files,
+            "payload_sha256": _combined_payload_sha256({
+                role: entry["sha256"] for role, entry in payload_files.items()
+            }),
             "outputs": sorted(path.name for path in temp.iterdir() if path.is_file() and not path.name.startswith(".")),
         }
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -534,12 +859,37 @@ def run_generation(
                 if path.is_file() and not path.name.startswith(".") and path != checksum_path:
                     checksum_handle.write(f"{sha256_file(path)}  {path.name}\n")
         output.parent.mkdir(parents=True, exist_ok=True)
+        if output.exists():
+            raise FileExistsError(f"output already exists: {output}")
         temp.rename(output)
         return output
     except Exception:
-        log("run_failed")
-        log_handle.close()
+        if log_handle is not None and not log_handle.closed:
+            try:
+                log("run_failed")
+            except OSError:
+                pass
         raise
+    finally:
+        active_error = sys.exc_info()[1]
+        try:
+            try:
+                if database is not None:
+                    database.close()
+            finally:
+                try:
+                    if log_handle is not None and not log_handle.closed:
+                        log_handle.close()
+                finally:
+                    if temp.exists():
+                        shutil.rmtree(temp)
+        except BaseException as cleanup_error:
+            if active_error is None:
+                raise
+            if hasattr(active_error, "add_note"):
+                active_error.add_note(f"additional cleanup failure: {cleanup_error}")
+        finally:
+            _release_generation_lock(lock_path, lock_token)
 
 
 @contextmanager
@@ -550,19 +900,15 @@ def _orf_output_sink(directory: Path, prefix: str) -> Iterator[Callable[[OrfReco
     table = directory / f"{prefix}.orfs.tsv.gz"
     with deterministic_gzip_text(faa) as faa_handle, deterministic_gzip_text(fna) as fna_handle, deterministic_gzip_text(gff) as gff_handle, deterministic_gzip_text(table) as table_handle:
         gff_handle.write("##gff-version 3\n")
-        writer = csv.DictWriter(
-            table_handle,
-            fieldnames=[field.name for field in fields(OrfRecord)],
-            delimiter="\t",
-            lineterminator="\n",
-        )
-        writer.writeheader()
+        orf_fields = [field.name for field in fields(OrfRecord)]
+        writer = csv.writer(table_handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(orf_fields)
 
         def write(orf: OrfRecord) -> None:
             faa_handle.write(f">{orf.id}\n{orf.protein_sequence}\n")
             fna_handle.write(f">{orf.id}\n{orf.nucleotide_sequence}\n")
             attrs = f"ID={orf.id};protein_id={orf.id};partial={int(orf.partial_begin)}{int(orf.partial_end)}"
             gff_handle.write(f"{orf.contig_id}\tpyrodigal\tCDS\t{orf.start}\t{orf.end}\t.\t{orf.strand}\t0\t{attrs}\n")
-            writer.writerow(asdict(orf))
+            writer.writerow(tuple(getattr(orf, name) for name in orf_fields))
 
         yield write

@@ -23,6 +23,15 @@ def _open_text(path: Path) -> TextIO:
 
 def read_fasta(path: str | Path) -> Iterator[FastaRecord]:
     path = Path(path)
+    seen_ids: set[str] = set()
+
+    def build_record(description: str, chunks: list[str]) -> FastaRecord:
+        record_id = description.split()[0]
+        if record_id in seen_ids:
+            raise ValueError(f"Duplicate FASTA identifier {record_id!r} in {path}")
+        seen_ids.add(record_id)
+        return FastaRecord(record_id, description, "".join(chunks))
+
     with _open_text(path) as handle:
         description: str | None = None
         chunks: list[str] = []
@@ -31,8 +40,11 @@ def read_fasta(path: str | Path) -> Iterator[FastaRecord]:
             if not line:
                 continue
             if line.startswith(">"):
+                raw_header = raw_line.rstrip("\r\n")
+                if any(not character.isprintable() for character in raw_header):
+                    raise ValueError(f"Control character in FASTA header in {path}")
                 if description is not None:
-                    yield FastaRecord(description.split()[0], description, "".join(chunks))
+                    yield build_record(description, chunks)
                 description = line[1:].strip()
                 if not description:
                     raise ValueError(f"Empty FASTA header in {path}")
@@ -42,7 +54,7 @@ def read_fasta(path: str | Path) -> Iterator[FastaRecord]:
                     raise ValueError(f"Sequence before FASTA header in {path}")
                 chunks.append(line)
         if description is not None:
-            yield FastaRecord(description.split()[0], description, "".join(chunks))
+            yield build_record(description, chunks)
 
 
 def peptide_id(sequence: str) -> str:

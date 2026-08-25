@@ -16,5 +16,4 @@ coverage.xml
 htmlcov/
 results/
 work/
-tests/
 .*.incomplete.*
