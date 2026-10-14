@@ -4,6 +4,16 @@ All notable user-visible changes to GenoToPep are documented here.
 
 ## [Unreleased]
 
+## [0.2.0.2] - 2026-10-14
+
+### Fixed
+
+- Return an empty ORF result for contigs on which Pyrodigal predicts no genes, instead of attempting to read unavailable training metadata.
+
+### Validation
+
+- Added a regression test for short contigs without predicted genes.
+
 ## [0.2.0.1] - 2026-08-25
 
 ### Documentation
@@ -48,6 +58,7 @@ All notable user-visible changes to GenoToPep are documented here.
 - Candidate generation remains exhaustive: there is no cap, sampling, or approximate deduplication.
 - Self-authored checksums detect accidental corruption and internal inconsistency; they are not authentication against deliberate replacement of the complete output inventory.
 
-[Unreleased]: https://github.com/ljunwon1114/GenoToPep/compare/v0.2.0.1...HEAD
+[Unreleased]: https://github.com/ljunwon1114/GenoToPep/compare/v0.2.0.2...HEAD
+[0.2.0.2]: https://github.com/ljunwon1114/GenoToPep/compare/v0.2.0.1...v0.2.0.2
 [0.2.0.1]: https://github.com/ljunwon1114/GenoToPep/compare/v0.2.0...v0.2.0.1
 [0.2.0]: https://github.com/ljunwon1114/GenoToPep/compare/v0.1.0.1...v0.2.0

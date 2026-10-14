@@ -1,5 +1,6 @@
 .venv/
 .venv-*/
+.release-venv-*/
 venv/
 env/
 .env/

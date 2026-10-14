@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "genotopep"
-version = "0.2.0.1"
+version = "0.2.0.2"
 description = "Reproducible peptide candidate generation from assemblies and predicted proteins"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -47,6 +47,7 @@ Issues = "https://github.com/ljunwon1114/GenoToPep/issues"
 [tool.hatch.build]
 exclude = [
   "/.venv*",
+  "/.release-venv*",
   "/venv",
   "/env",
   "/.env",

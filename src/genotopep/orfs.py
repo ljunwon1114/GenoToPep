@@ -51,6 +51,8 @@ def call_orfs(
     min_gene = minimum_gene_nt(min_protein_aa)
     finder = finder or build_gene_finder(min_protein_aa)
     genes = finder.find_genes(sequence)
+    if len(genes) == 0:
+        return []
     translation_table = genes.training_info.translation_table
     records: list[OrfRecord] = []
     for index, gene in enumerate(genes, start=1):

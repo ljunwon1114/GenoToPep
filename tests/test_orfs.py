@@ -5,6 +5,10 @@ def test_ten_residue_complete_orf_requires_33_nt():
     assert minimum_gene_nt(10) == 33
 
 
+def test_contig_without_predicted_genes_returns_empty_records():
+    assert call_orfs("short_contig", "ACGTACGT", min_protein_aa=10) == []
+
+
 def test_pyrodigal_returns_stop_free_protein_and_coordinates():
     coding = "ATG" + "GCTGACAAAGTTCCGGAT" * 20 + "TAA"
     sequence = "A" * 60 + "AGGAGGAAAAAA" + coding + "A" * 60

@@ -61,18 +61,18 @@ def test_changelog_documents_the_0_2_0_breaking_changes():
         assert contract in changelog
 
 
-def test_patch_release_metadata_and_changelog_are_0_2_0_1():
+def test_patch_release_metadata_and_changelog_are_0_2_0_2():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     package_init = (ROOT / "src" / "genotopep" / "__init__.py").read_text(
         encoding="utf-8"
     )
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert 'version = "0.2.0.1"' in pyproject
-    assert '__version__ = "0.2.0.1"' in package_init
-    assert "## [0.2.0.1] - 2026-08-25" in changelog
-    assert "compare/v0.2.0...v0.2.0.1" in changelog
-    assert "compare/v0.2.0.1...HEAD" in changelog
+    assert 'version = "0.2.0.2"' in pyproject
+    assert '__version__ = "0.2.0.2"' in package_init
+    assert "## [0.2.0.2] - 2026-10-14" in changelog
+    assert "compare/v0.2.0.1...v0.2.0.2" in changelog
+    assert "compare/v0.2.0.2...HEAD" in changelog
 
 
 def test_readme_documents_version_independent_bioconda_install():
